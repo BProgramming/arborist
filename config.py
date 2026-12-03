@@ -10,16 +10,19 @@ Usage (called by arborist.sh):
     config.py --init         create your config from the example if you have none
     config.py --shell        print `KEY=value` lines (shell-quoted) to eval
     config.py --server-args  print llama-server arguments, one per line
+    config.py --adapters     print each adapter to download: URL, path, SHA-256 (tab-separated)
 
 chat.py imports load() directly.
 """
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import sys
 import tomllib
+from urllib.parse import urlparse
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -129,6 +132,11 @@ BACKENDS = {"vulkan", "cuda", "hip", "cpu"}
 KV_TYPES = {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"}
 FA_MODES = {"on", "off", "auto"}
 EDIT_APPROVALS = {"ask", "auto"}
+# LoRA adapters ([[adapters]]): what one entry may set, and the most strength
+# /adapter accepts (past ~2 a projection-style adapter overshoots and output
+# degrades).
+ADAPTER_KEYS = {"name": "", "url": "", "sha256": "", "scale": 1.0}
+ADAPTER_MAX_SCALE = 2.0
 
 
 class ConfigError(Exception):
@@ -136,7 +144,17 @@ class ConfigError(Exception):
 
 
 def _merge(base: dict, override: dict) -> dict:
-    out = {}
+    override = dict(override)
+    # [[adapters]] is a list of tables, not a section of settings.
+    adapters = override.pop("adapters", [])
+    if not isinstance(adapters, list) or not all(isinstance(a, dict) for a in adapters):
+        raise ConfigError("adapters must be [[adapters]] tables")
+    out = {"adapters": []}
+    for i, a in enumerate(adapters, 1):
+        unknown = set(a) - set(ADAPTER_KEYS)
+        if unknown:
+            raise ConfigError(f"unknown key(s) in adapter {i}: {', '.join(sorted(unknown))}")
+        out["adapters"].append({**ADAPTER_KEYS, **a})
     for section, defaults in base.items():
         user = override.get(section, {})
         if not isinstance(user, dict):
@@ -186,6 +204,34 @@ def _check_types(c: dict) -> None:
     for key in ("temperature", "top_p", "min_p", "presence_penalty"):
         _check(_is_number(ch[key]), f"chat.{key} must be a number, not {ch[key]!r}")
     _check(isinstance(c["tools"]["enabled"], bool), "tools.enabled must be true or false")
+
+
+def _validate_adapters(c: dict) -> None:
+    names, files = set(), set()
+    for i, a in enumerate(c["adapters"], 1):
+        _check(isinstance(a["name"], str) and re.fullmatch(r"[A-Za-z0-9_-]+", a["name"]) is not None,
+               f"adapter {i}: name must be letters, digits, - or _ (it's what /adapter takes)")
+        where = f"adapter {a['name']!r}"
+        _check(a["name"] not in names, f"{where} is listed twice")
+        names.add(a["name"])
+        _check(isinstance(a["url"], str) and a["url"].startswith("https://") and a["url"].endswith(".gguf"),
+               f"{where}: url must be an https:// URL of a .gguf file")
+        file = Path(urlparse(a["url"]).path).name
+        # llama-server's --lora-scaled takes FNAME:SCALE and splits on ':' and ','.
+        _check(not any(ch_ in file for ch_ in ":,%"), f"{where}: the url's file name can't contain ':', ',' or '%'")
+        _check(file != c["model"]["file"] and file != c["model"]["mmproj_file"],
+               f"{where}: the url's file name is the model's")
+        _check(file not in files, f"{where}: another adapter downloads to the same file name, {file}")
+        files.add(file)
+        _check(isinstance(a["sha256"], str) and (a["sha256"] == "" or re.fullmatch(r"[0-9a-f]{64}", a["sha256"])),
+               f"{where}: sha256 must be \"\" or 64 lowercase hex digits")
+        _check(_is_number(a["scale"]) and 0 < a["scale"] <= ADAPTER_MAX_SCALE,
+               f"{where}: scale must be a number above 0 and at most {ADAPTER_MAX_SCALE:g}")
+    if c["adapters"]:
+        root = os.path.expanduser(c["paths"]["root"])
+        _check(not any(ch_ in root for ch_ in ":,"),
+               "paths.root can't contain ':' or ',' while [[adapters]] are set "
+               "(llama-server's --lora-scaled can't take such a path)")
 
 
 def _validate(c: dict) -> None:
@@ -263,6 +309,7 @@ def _validate(c: dict) -> None:
     _check(isinstance(ch["env_vars"], list) and all(
         isinstance(v, str) and v.replace("_", "").isalnum() for v in ch["env_vars"]),
         'chat.env_vars must be a list of variable names, e.g. ["VIRTUAL_ENV"]')
+    _validate_adapters(c)
     k = c["compaction"]
     _check(isinstance(k["enabled"], bool), "compaction.enabled must be true or false")
     for key in ("threshold", "target"):
@@ -353,6 +400,9 @@ def load(path: str | os.PathLike | None = None) -> dict:
         "session_dir": str(root / "sessions"),
         "kv_dir": str(root / "kv"),
         "base_url": base_url,
+        # [[adapters]], with where each is saved (next to the model).
+        "adapters": [{**a, "path": str(root / "models" / Path(urlparse(a["url"]).path).name)}
+                     for a in cfg["adapters"]],
     }
     return cfg
 
@@ -418,6 +468,12 @@ def server_args(cfg: dict) -> list[str]:
         # load it back (/resume). The server only takes bare file names here,
         # so no client can make it write anywhere else.
         args += ["--slot-save-path", d["kv_dir"]]
+    for a in d["adapters"]:
+        # Loaded at scale 0: a request that doesn't name a scale gets the
+        # stored one, so an adapter is off unless asked for. (Not
+        # --lora-init-without-apply: that only skips applying it at load,
+        # and requests still default to --lora's 1.0.)
+        args += ["--lora-scaled", f"{a['path']}:0"]
     args += model_options(cfg)
     args += s["extra_args"]
     return args
@@ -435,13 +491,19 @@ def shell_lines(cfg: dict) -> list[str]:
         "CFG_VISION": "1" if m["vision"] else "0",
         "CFG_MODEL_REPO": m["repo"],
         "CFG_STARTUP_TIMEOUT": str(s["startup_timeout"]),
-        **{f"CFG_{k.upper()}": str(v) for k, v in d.items()},
+        **{f"CFG_{k.upper()}": str(v) for k, v in d.items() if k != "adapters"},
     }
     return [f"{k}={shlex.quote(v)}" for k, v in values.items()]
 
 
+def adapter_downloads(cfg: dict) -> list[str]:
+    """One line per adapter for the launcher to fetch: URL, path, SHA-256
+    (may be empty), tab-separated."""
+    return [f"{a['url']}\t{a['path']}\t{a['sha256']}" for a in cfg["derived"]["adapters"]]
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 2 or argv[1] not in ("--init", "--shell", "--server-args"):
+    if len(argv) != 2 or argv[1] not in ("--init", "--shell", "--server-args", "--adapters"):
         print(__doc__, file=sys.stderr)
         return 2
     if argv[1] == "--init":
@@ -459,7 +521,8 @@ def main(argv: list[str]) -> int:
     except ConfigError as e:
         print(f"config error: {e}", file=sys.stderr)
         return 1
-    lines = shell_lines(cfg) if argv[1] == "--shell" else server_args(cfg)
+    lines = {"--shell": shell_lines, "--server-args": server_args,
+             "--adapters": adapter_downloads}[argv[1]](cfg)
     print("\n".join(lines))
     return 0
 

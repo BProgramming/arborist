@@ -12,8 +12,9 @@
 #   Another GPU    [build] backend (vulkan runs on AMD, NVIDIA and Intel; cuda
 #                  and hip are the vendor routes), then size [server] ctx_size
 #                  to your VRAM: see the note there.
-#   Another model  [model] repo, file and efforts, and clear [options]
-#                  server_args. Nothing else has to change: the llama.cpp fork
+#   Another model  [model] repo, file and efforts, clear [options]
+#                  server_args, and remove any [[adapters]]. Nothing else
+#                  has to change: the llama.cpp fork
 #                  in [build] runs ordinary GGUF models too.
 
 [paths]
@@ -96,6 +97,30 @@ mmproj_file = "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf"
 # Bonsai 2.5 (PrismML fork): the template throws on efforts it doesn't know, so
 # restrict them, and map strays to the default instead of an HTTP 500.
 server_args = "--reasoning-effort-allow {efforts} --reasoning-effort-fallback {effort}"
+
+# LoRA adapters: small add-ons trained for one set of weights (a style, a
+# domain, your own codebase), switched on and off in the chat with /adapter.
+# Each is downloaded next to the model and loaded with it, at scale 0. Every
+# adapter starts off in every session, and while one is off it costs no
+# compute. Arborist sends each adapter's scale with every request, so
+# delegated tasks and other clients of the server get the plain model.
+# Changes here take effect when the server next starts (./arborist.sh stop).
+# None by default; with none, /adapter isn't offered. One table per adapter:
+#
+# [[adapters]]
+# name = "my-style"   # what /adapter takes: letters, digits, - and _
+# # An https URL of the .gguf file. Pin a commit or revision rather than a
+# # branch, so the file can't change under you.
+# url = "https://huggingface.co/OWNER/REPO/resolve/COMMIT/my-style-lora.gguf"
+# # SHA-256 of the file, checked after the download. Leave "" and it is
+# # looked up only if the file is in model.repo; otherwise it isn't checked.
+# sha256 = ""
+# # Strength while on (above 0, at most 2). /adapter NAME SCALE changes it
+# # for the session.
+# scale = 1.0
+#
+# An adapter fits the weights it was trained on: remove it when you change
+# [model], or the model may break.
 
 [server]
 host = "127.0.0.1"   # keep on loopback; there's no auth
