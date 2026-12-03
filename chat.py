@@ -213,6 +213,10 @@ Commands:
                         logs, checkpoints; asks about memories), then no
                         parking, memory saves or history; lasts until you leave.
                         Warns if other sessions share the server
+  /adapter [NAME [on|off|SCALE]]
+                        switch a LoRA adapter from [[adapters]] on or off
+                        from the next reply (NAME alone toggles; SCALE above
+                        0, at most 2; no NAME: list them). All start off
   /mimic [LIMIT] PROMPT write PROMPT in the voice of this folder's files
                         (newest first, up to half the context) into
                         NAME.draft here; LIMIT caps the characters (one
@@ -302,6 +306,23 @@ class Client:
                 detail = data["error"].get("message") or detail
             raise SlotError(resp.status, detail)
         return data if isinstance(data, dict) else {}
+
+    def lora_adapters(self) -> list[dict]:
+        """The LoRA adapters the server loaded (llama-server's
+        /lora-adapters). Raises OSError or ValueError if it can't say."""
+        conn = self._conn(5)
+        try:
+            conn.request("GET", "/lora-adapters")
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+        if resp.status != 200:
+            raise ValueError(f"/lora-adapters returned HTTP {resp.status}")
+        data = json.loads(raw)
+        if not isinstance(data, list):
+            raise ValueError("/lora-adapters returned no list")
+        return [a for a in data if isinstance(a, dict)]
 
     def tokenize(self, text: str) -> int:
         """How many tokens the model's own tokenizer makes of `text`
@@ -1286,6 +1307,16 @@ class Chat:
         self.system_prompt = ch["system_prompt"]
         self.efforts: list[str] = cfg["model"]["efforts"]
         self.effort = ch["reasoning_effort"] if self.efforts else ""
+        # [[adapters]]: all off unless turned on with /adapter. The server
+        # loads them at scale 0, and every request also names each one's
+        # scale (0 while off), so a server started with one on (by hand)
+        # can't apply it behind your back. Their server ids are looked up
+        # before the first request.
+        self.adapters: dict[str, dict] = {
+            a["name"]: {"path": a["path"], "scale": float(a["scale"]), "on": False}
+            for a in cfg["derived"]["adapters"]}
+        self._adapter_ids: dict[str, int] = {}
+        self._adapters_looked_up = False
         self.ui = TerminalUI(ch["show_thinking"])
         self.messages: list[dict] = []
         self.pending_files: list[tuple[str, str]] = []
@@ -1455,6 +1486,7 @@ class Chat:
         effort = self.cfg["compaction"]["summary_effort"] or self.effort
         if effort:
             body["reasoning_effort"] = effort
+        self._add_lora(body)
         self.ui.notice("  writing a summary of the earlier turns…")
         text = []
         for chunk in self.client.stream_chat(body):
@@ -1486,6 +1518,7 @@ class Chat:
             body["id_slot"] = sessions.SLOT
         if self.effort:
             body["reasoning_effort"] = self.effort
+        self._add_lora(body)
         tools = self.agent_tools
         if tools:
             # Tool definitions stay in every request (even with tools switched
@@ -1494,6 +1527,86 @@ class Chat:
             body["tools"] = tools.schemas
             body["tool_choice"] = "auto" if with_tools else "none"
         return body
+
+    def _add_lora(self, body: dict) -> None:
+        """Each adapter's scale for this request, on or off, for every
+        adapter the server has."""
+        if self.adapters and not self._adapters_looked_up:
+            self._find_adapters()  # one it doesn't have, it can't apply anyway
+        if self._adapter_ids:
+            body["lora"] = [{"id": i, "scale": self.adapters[n]["scale"] if self.adapters[n]["on"] else 0.0}
+                            for n, i in sorted(self._adapter_ids.items(), key=lambda kv: kv[1])]
+
+    def _find_adapters(self) -> str | None:
+        """Look up the server's id for each configured adapter; None if
+        that worked, else why not."""
+        self._adapters_looked_up = True
+        try:
+            loaded = self.client.lora_adapters()
+        except (OSError, ValueError) as e:
+            return f"couldn't ask the server for its adapters ({e})"
+        by_path = {os.path.realpath(a["path"]): a["id"] for a in loaded
+                   if isinstance(a.get("id"), int) and isinstance(a.get("path"), str)}
+        self._adapter_ids = {n: by_path[os.path.realpath(a["path"])] for n, a in self.adapters.items()
+                             if os.path.realpath(a["path"]) in by_path}
+        return None
+
+    def _cmd_adapter(self, args, _raw) -> None:
+        if not args:
+            for n, a in self.adapters.items():
+                print(f"  {n:<16} {'on' if a['on'] else 'off':<4} scale {a['scale']:g}")
+            return
+        name, a = args[0], self.adapters.get(args[0])
+        usage = (f"usage: /adapter NAME [on|off|SCALE]  (SCALE above 0, at most "
+                 f"{model_config.ADAPTER_MAX_SCALE:g}; adapters: {', '.join(self.adapters)})")
+        if a is None:
+            print(red(f"no adapter called {name!r}. {usage}"))
+            return
+        scale = a["scale"]
+        if len(args) == 1:
+            on = not a["on"]
+        elif args[1] in ("on", "off"):
+            on = args[1] == "on"
+        else:
+            try:
+                scale = float(args[1])
+            except ValueError:
+                print(red(usage))
+                return
+            if not 0 < scale <= model_config.ADAPTER_MAX_SCALE:  # also rejects nan
+                print(red(usage))
+                return
+            on = True
+        if on and name not in self._adapter_ids:
+            # The server silently ignores a scale for an adapter it doesn't
+            # have, so this has to be caught here or it would seem to work.
+            problem = self._find_adapters() or (
+                None if name in self._adapter_ids else
+                "the server doesn't have it loaded: it was probably started before the adapter was "
+                "added to [[adapters]], or isn't arborist's. Run `./arborist.sh stop` and start again")
+            if problem:
+                print(red(f"{name} stays off: {problem}"))
+                return
+        changed = on != a["on"] or (on and scale != a["scale"])
+        a["on"], a["scale"] = on, scale
+        state = f"on (scale {scale:g})" if on else "off"
+        # The server drops a slot's cached prompt when an adapter's scale
+        # changes, so the whole conversation is read again under the new one.
+        print(dim(f"{name}: {state}" + ("; the next reply re-reads the conversation" if changed else "")))
+
+    def _help(self) -> str:
+        """HELP, without /adapter when no adapters are configured."""
+        if self.adapters:
+            return HELP
+        lines, out, skipping = HELP.split("\n"), [], False
+        for line in lines:
+            if line.startswith("  /"):
+                skipping = line.startswith("  /adapter")
+            elif not line.startswith("        "):
+                skipping = False
+            if not skipping:
+                out.append(line)
+        return "\n".join(out)
 
     def _print_stats(self, compact: bool = False) -> None:
         ctx: int = self.cfg["server"]["ctx_size"] // self.cfg["server"]["parallel"]
@@ -1997,7 +2110,7 @@ class Chat:
     def _commands(self) -> dict[str, tuple[Callable[[list[str], str], None], int | None]]:
         """Command name -> (handler(args, raw), most arguments it takes or None)."""
         return {
-            "help": (lambda a, r: print(HELP), 0),
+            "help": (lambda a, r: print(self._help()), 0),
             "clear": (self._cmd_clear, 0),
             "effort": (self._cmd_effort, 1),
             "think": (self._cmd_think, 0),
@@ -2016,6 +2129,8 @@ class Chat:
             "config": (self._cmd_config, 0),
             "private": (lambda a, r: self._cmd_private(), 0),
             "mimic": (self._cmd_mimic, None),
+            # Only with [[adapters]] configured; otherwise an unknown command.
+            **({"adapter": (self._cmd_adapter, 2)} if self.adapters else {}),
         }
 
     # -- changes ------------------------------------------------------------
@@ -2238,6 +2353,7 @@ class Chat:
         }
         if self.effort:
             body["reasoning_effort"] = self.effort
+        self._add_lora(body)
         text = []
         for chunk in self.client.stream_chat(body):
             for choice in chunk.get("choices") or []:
@@ -2525,7 +2641,8 @@ class Chat:
     def _toolbar(self) -> str:
         pct = 100 * self.ctx_used / self.context_tokens if self.context_tokens else 0.0
         return chat_input.toolbar_text(neutralize(self.model_name), self.effort,
-                                       self.tools_enabled, pct, private=self.private)
+                                       self.tools_enabled, pct, private=self.private,
+                                       adapters=", ".join(n for n, a in self.adapters.items() if a["on"]))
 
     def _make_prompt(self) -> chat_input.RichPrompt | None:
         """The prompt_toolkit prompt, or None to use input()."""

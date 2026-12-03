@@ -56,6 +56,8 @@ load_config() {
   out="$("$PY" "$HERE/config.py" --shell)" || die "could not load config"
   eval "$out"
   mapfile -t SERVER_ARGS < <("$PY" "$HERE/config.py" --server-args)
+  # [[adapters]]: one "URL<tab>path<tab>SHA-256" line each.
+  mapfile -t ADAPTERS < <("$PY" "$HERE/config.py" --adapters)
   mkdir -p "$CFG_ROOT" "$CFG_MODEL_DIR" "$CFG_LOG_DIR" "$CFG_HISTORY_DIR" "$CFG_KV_DIR"
   PID_FILE="$CFG_ROOT/server.pid"
   # Python packages the chat uses (pyproject.toml), installed here rather than
@@ -300,14 +302,18 @@ except Exception:
 }
 
 download() {
-  local url="$1" dest="$2" name ok_marker
+  # download URL DEST [SHA256]: a pinned SHA256 is used as given; without one
+  # it's asked of Hugging Face (model.repo).
+  local url="$1" dest="$2" pinned="${3:-}" name ok_marker
   name="$(basename "$dest")"
   ok_marker="$dest.verified"
   [[ -f "$dest" && -f "$ok_marker" ]] && { info "$name present"; return; }
 
-  local want="" size=0 remote
-  remote="$(remote_info "$name")"
-  [[ -n "$remote" ]] && read -r want size <<<"$remote"
+  local want="$pinned" size=0 remote
+  if [[ -z "$want" ]]; then
+    remote="$(remote_info "$name")"
+    [[ -n "$remote" ]] && read -r want size <<<"$remote"
+  fi
   [[ "$size" =~ ^[0-9]+$ ]] || size=0
 
   if [[ ! -f "$dest" ]]; then
@@ -348,6 +354,11 @@ fetch_models() {
   if [[ "$CFG_VISION" == 1 ]]; then
     download "$CFG_MMPROJ_URL" "$CFG_MMPROJ_PATH"
   fi
+  local line url path sha
+  for line in "${ADAPTERS[@]}"; do
+    IFS=$'\t' read -r url path sha <<<"$line"
+    download "$url" "$path" "$sha"
+  done
 }
 
 # --------------------------------------------------------------- server ---

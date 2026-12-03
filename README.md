@@ -152,8 +152,9 @@ through Vulkan), not a set of universal defaults.
 
 Set `model.repo` and `model.file` to any GGUF on Hugging Face. Then set
 `model.efforts` to the reasoning levels its chat template accepts (or `[]`
-for a model with no effort control), and clear `options.server_args`: its
-flags are specific to Bonsai, and arborist won't start with `{efforts}` in
+for a model with no effort control), clear `options.server_args`, and
+remove any [`[[adapters]]`](#lora-adapters) (an adapter fits only the weights
+it was trained on). `options.server_args` flags are specific to Bonsai, and arborist won't start with `{efforts}` in
 them while `model.efforts` is empty. Check the `[chat]` sampling values
 against what the model's authors recommend.
 
@@ -298,6 +299,44 @@ file you asked for, and a parked chat you `/resume`d is still parked (until
 the next normal chat you leave in that folder replaces it). If anything can't
 be taken back, it says what. The toolbar shows `PRIVATE` while it's on.
 
+## LoRA adapters
+
+A LoRA adapter is a small add-on trained for one set of weights. It can
+change the model's style, teach it a domain, or fit it to your codebase.
+List adapters in your config as `[[adapters]]` tables (see the commented
+example there) and switch them in the chat with `/adapter`:
+
+| | |
+|---|---|
+| `/adapter` | list them, with whether each is on and its scale |
+| `/adapter NAME` | toggle one |
+| `/adapter NAME on`, `/adapter NAME off` | set it |
+| `/adapter NAME 1.5` | on, at that scale for this session (above 0, at most 2; default the entry's `scale`) |
+
+- **Downloaded and checked like the model.** The launcher fetches each
+  adapter's `url` into the models folder and checks it against `sha256`. Pin
+  the URL to a commit or revision so the file can't change under you.
+- **Off unless you turn it on, everywhere.** The server loads each adapter
+  with `--lora-scaled PATH:0`, so a request that doesn't name a scale gets the
+  plain model. That includes delegated tasks and anything else on
+  `./arborist.sh server`. At scale 0 llama.cpp leaves an adapter out of the
+  computation entirely. On top of that, every chat request names each
+  adapter's scale, 0 while off, so a server started with one on (by hand)
+  can't switch it on for you. Every session starts with all of them off, and
+  the toolbar lists the ones that are on. They apply to the conversation, and
+  to `/compact` summaries and `/mimic` drafts.
+- **Switching makes the next reply re-read the whole conversation.**
+  llama-server drops a slot's cached prompt when an adapter's scale changes,
+  so the new setting applies to everything, not only the new turn.
+- **The server has to have loaded it.** Adapters added to the config after
+  the server started aren't loaded until it restarts (`./arborist.sh stop`,
+  then start again). `/adapter` says so and leaves the adapter off, because
+  llama-server silently ignores a scale for an adapter it doesn't have.
+- **An adapter fits one set of weights.** Remove your adapters when you
+  change the model. With none configured, `/adapter` isn't offered at all.
+- **Approval prompts, the sandbox and the workspace limits don't change.** An
+  adapter changes how the model behaves, not what arborist lets it do.
+
 ## Chat commands
 
 | Command | What it does |
@@ -321,6 +360,7 @@ be taken back, it says what. The toolbar shows `PRIVATE` while it's on.
 | `/diff [-f] [PATH…]` | files changed since this session started, in the workspace or under `PATH` (`-f`/`--full`: the whole diff) |
 | `/config` | open your config in `$VISUAL` or `$EDITOR` (else nano or vi); `[tools]` changes apply right away, the rest after a restart |
 | `/private` | keep nothing from this session once you leave, taking back what it has written so far (see [Private sessions](#private-sessions)) |
+| `/adapter [NAME [on\|off\|SCALE]]` | switch a LoRA adapter on or off, or list them; only with `[[adapters]]` configured (see [LoRA adapters](#lora-adapters)) |
 | `/mimic [LIMIT] PROMPT` | write `PROMPT` in the voice of the files in this folder, into `NAME.draft` next to them (see [Writing in your voice](#writing-in-your-voice)) |
 
 ### The prompt
