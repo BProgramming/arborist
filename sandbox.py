@@ -53,7 +53,7 @@ _disable_userns: bool | None = None
 
 @dataclass
 class Spec:
-    workspace: Path
+    workspace: Path | None                                # None: no workspace at all (MCP servers)
     cwd: Path
     reads: list[Path] = field(default_factory=list)      # read-only binds
     writable: list[Path] = field(default_factory=list)   # writable binds outside the workspace
@@ -62,10 +62,11 @@ class Spec:
     workspace_writable: bool = True                      # False for probes
     display: bool = False
     gpu: bool = False
+    network: bool = False                                # share the host's network (MCP servers only)
 
     def outside_writes(self) -> list[Path]:
         """Writable folders outside the workspace, for the approval prompt."""
-        return [w for w in self.writable if not _within(w, self.workspace)]
+        return [w for w in self.writable if self.workspace is None or not _within(w, self.workspace)]
 
 
 def _within(p: Path, d: Path) -> bool:
@@ -114,9 +115,11 @@ def supports_disable_userns() -> bool:
     return _disable_userns
 
 
-def _base_args() -> list[str]:
+def _base_args(network: bool = False) -> list[str]:
     """The system part of the sandbox: everything but the per-run binds."""
     args = ["--die-with-parent", "--new-session", "--unshare-all", "--unshare-user"]
+    if network:
+        args.append("--share-net")
     if supports_disable_userns():
         args.append("--disable-userns")  # no nested namespaces (the classic escalation start)
     args += ["--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"]
@@ -134,8 +137,10 @@ def _base_args() -> list[str]:
 def wrap(argv: list[str], spec: Spec, env: dict[str, str]) -> list[str]:
     """`argv` rewritten to run inside the sandbox, with exactly `env`."""
     home = Path(env.get("HOME") or Path.home())
-    ws = spec.workspace.resolve()
-    args: list[str] = [bwrap_path() or "bwrap"] + _base_args() + ["--tmpfs", str(home)]
+    ws = spec.workspace.resolve() if spec.workspace is not None else None
+    args: list[str] = [bwrap_path() or "bwrap"] + _base_args(spec.network) + ["--tmpfs", str(home)]
+    if spec.network:
+        args += _resolver_args()
 
     # Reads already visible through another bind are skipped: under /usr or
     # /etc, or inside the workspace or a writable folder (where a separate
@@ -143,12 +148,14 @@ def wrap(argv: list[str], spec: Spec, env: dict[str, str]) -> list[str]:
     # compiled binary's own folder). Project folders that must stay read-only
     # are in spec.protect.
     reads, protect = [], list(spec.protect)
+    visible = [Path("/usr"), Path("/etc"), *spec.writable] + ([ws] if ws else [])
     for r in dedupe(spec.reads):
-        if not any(_within(r, d) for d in (Path("/usr"), Path("/etc"), ws, *spec.writable)):
+        if not any(_within(r, d) for d in visible):
             reads.append(r)
     for r in reads:
         args += ["--ro-bind", str(r), str(r)]
-    args += ["--bind" if spec.workspace_writable else "--ro-bind", str(ws), str(ws)]
+    if ws is not None:
+        args += ["--bind" if spec.workspace_writable else "--ro-bind", str(ws), str(ws)]
     for w in dedupe(spec.writable):
         args += ["--bind", str(w), str(w)]
     for p in dedupe(protect):
@@ -157,7 +164,7 @@ def wrap(argv: list[str], spec: Spec, env: dict[str, str]) -> list[str]:
     for h in dedupe(spec.hide):
         if os.path.isdir(h):
             args += ["--tmpfs", str(h)]
-    for f in _credential_files(reads + [ws]):
+    for f in _credential_files(reads + ([ws] if ws else [])):
         args += ["--ro-bind", "/dev/null", str(f)]
 
     env = dict(env)
@@ -174,6 +181,17 @@ def wrap(argv: list[str], spec: Spec, env: dict[str, str]) -> list[str]:
     for k, v in sorted(env.items()):
         args += ["--setenv", k, v]
     args += ["--chdir", str(spec.cwd.resolve()), "--"] + argv
+    return args
+
+
+def _resolver_args() -> list[str]:
+    """With the network shared, name lookups need the resolver's files.
+    /etc/resolv.conf is often a symlink into /run (systemd-resolved,
+    NetworkManager), and /run isn't in the sandbox: bind just those folders,
+    read-only."""
+    args = []
+    for d in ("/run/systemd/resolve", "/run/NetworkManager", "/run/resolvconf"):
+        args += ["--ro-bind-try", d, d]
     return args
 
 

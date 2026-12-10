@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Callable, Protocol
 from urllib.parse import urlsplit
 
 import changes
+import mcp as mcp_mod
 import outline as outline_mod
 import runners
 import sandbox
@@ -79,6 +80,7 @@ class Approver(Protocol):
                     notes: Sequence[str] = (), view: str | None = None) -> Decision: ...
     def approve_fetch(self, host: str, url: str, reason: str = "", scope: str = "") -> Decision: ...
     def approve_memory(self, fact: str, block: str, similar: list[str], web_tainted: bool) -> MemoryChoice: ...
+    def approve_mcp(self, server: str, tool: str, arguments: str, notes: Sequence[str] = ()) -> Decision: ...
 
 
 @dataclass
@@ -413,6 +415,9 @@ class Toolbox:
         self._reason = ""
         self.fetcher = web.Fetcher(self._allow, timeout=self.limits.web_timeout,
                                    allow_private=self.limits.web_allow_private)
+        # The MCP server /mcp NAME turned on, if any: its tools join the
+        # model's for as long as it's on.
+        self.mcp: mcp_mod.McpSession | None = None
 
     def apply_limits(self, limits: "Limits") -> None:
         """New [tools] settings mid-session (after /config)."""
@@ -453,9 +458,9 @@ class Toolbox:
 
     @property
     def schemas(self) -> list[dict]:
-        if self.limits.web_enabled:
-            return TOOL_SCHEMAS
-        return [t for t in TOOL_SCHEMAS if t["function"]["name"] not in WEB_TOOLS]
+        own = TOOL_SCHEMAS if self.limits.web_enabled else [
+            t for t in TOOL_SCHEMAS if t["function"]["name"] not in WEB_TOOLS]
+        return own + (self.mcp.schemas() if self.mcp else [])
 
     @property
     def names(self) -> list[str]:
@@ -464,6 +469,8 @@ class Toolbox:
     # Dispatch -------------------------------------------------------------
 
     def call(self, name: str, raw_args: str | dict) -> ToolResult:
+        if self.mcp and name in self.mcp.tools:
+            return self._call_mcp(name, raw_args)
         handler = getattr(self, f"tool_{name}", None)
         if handler is None or name not in self.names:
             return ToolResult(f"error: unknown tool {name!r}; available: {', '.join(self.names)}")
@@ -496,6 +503,53 @@ class Toolbox:
             result = ToolResult(result)
         result.content = _truncate(result.content, self.limits.max_output_chars)
         return result
+
+    def _call_mcp(self, name: str, raw_args: str | dict) -> ToolResult:
+        """An MCP server's tool. Read-only local tools run without asking;
+        any other (it changes things, or reaches outside this machine) asks
+        each time, unless the user said [a]lways for it this session (until
+        /mcp off). An online tool's answer counts as web content: from then
+        on, file edits ask again, as after fetch_url."""
+        session = self.mcp
+        assert session is not None
+        tool = session.tools[name]
+        try:
+            args = json.loads(raw_args or "{}") if isinstance(raw_args, str) else dict(raw_args)
+            if not isinstance(args, dict):
+                raise ValueError("arguments must be a JSON object")
+        except (ValueError, TypeError) as e:
+            return ToolResult(f"error: couldn't parse arguments for {name}: {e}")
+        if not session.runs_freely(tool) and name not in session.always:
+            notes = []
+            if not tool.read_only:
+                notes.append("may change things (the server doesn't mark it read-only)")
+            if session.reaches_out(tool):
+                notes.append("may reach outside this machine (the server doesn't mark it local)")
+            if self.web_tainted:
+                notes.append("WEB: web content is in this conversation; check these arguments "
+                             "aren't something a page planted")
+            try:
+                d = self.approver.approve_mcp(session.name, tool.name,
+                                              json.dumps(args, indent=2, ensure_ascii=False), notes)
+            except EOFError:  # Ctrl-D at the prompt
+                return ToolResult(NO_ANSWER)
+            if not d.approved:
+                why = f" Their reason: {d.reason}" if d.reason else ""
+                return ToolResult(f"error: the user declined to let you run {name}.{why}")
+            if d.always:
+                session.always.add(name)
+        try:
+            text, is_error, restarted = session.call(name, args)
+        except mcp_mod.McpError as e:
+            return ToolResult(f"error: {e}")
+        if restarted:
+            self.on_notice(f"MCP server {session.name} had stopped; restarted it")
+        if session.reaches_out(tool):
+            # Its answer came from outside this machine: treat it like a web page.
+            self._taint()
+        if is_error:
+            text = f"error (reported by the tool): {text}"
+        return ToolResult(_truncate(text, self.limits.max_output_chars))
 
     def _log_internal_error(self, name: str, args: dict) -> Path | str:
         try:

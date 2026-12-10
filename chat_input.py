@@ -116,11 +116,12 @@ def save_suggestion(now: datetime) -> str:
 
 
 def toolbar_text(model: str, effort: str, tools_on: bool, context_pct: float,
-                 private: bool = False, adapters: str = "") -> str:
-    """`adapters`: the names of the LoRA adapters switched on, if any."""
+                 private: bool = False, adapters: str = "", mcp: str = "") -> str:
+    """`adapters`: the names of the LoRA adapters switched on, if any; `mcp`:
+    the MCP server that's on, if any."""
     return (f"Model: {model}, Effort: {effort or 'n/a'}, Tools: {'ON' if tools_on else 'OFF'}, "
             f"Context: {context_pct:.0f}%" + (", PRIVATE" if private else "")
-            + (f", Adapters: {adapters}" if adapters else ""))
+            + (f", Adapters: {adapters}" if adapters else "") + (f", MCP: {mcp}" if mcp else ""))
 
 
 class ChatCompleter(Completer):
