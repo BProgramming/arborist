@@ -503,7 +503,7 @@ take.
 |---|---|---|
 | `view_tree` | directory tree of the workspace | no |
 | `outline_file` | a source file's imports, classes and functions with line numbers | no |
-| `read_file` | read a text file, in pages | no |
+| `read_file` | read a text file, in pages; spreadsheets (`.ods`, `.xlsx`) come back as CSV, one section per sheet, read-only | no |
 | `list_files` | find files by glob | no |
 | `grep` | regex search across files | no |
 | `edit_file` | replace exact text in a file | yes, with a diff (unless `approve_edits = "auto"`) |

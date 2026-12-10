@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 import changes
 import mcp as mcp_mod
 import outline as outline_mod
+import sheets as sheets_mod
 import runners
 import sandbox
 import trail as trail_mod
@@ -293,6 +294,21 @@ def _read_text(p: Path) -> str:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         raise ToolError(f"{p.name} is not UTF-8 text") from None
+
+
+def _read_sheet(p: Path) -> str:
+    """A spreadsheet (.ods, .xlsx) as text: each sheet as CSV under a heading."""
+    if not p.exists():
+        raise ToolError(f"no such file: {p.name}")
+    if p.stat().st_size > MAX_TEXT_BYTES:
+        raise ToolError(f"{p.name} is larger than {MAX_TEXT_BYTES // 1024 // 1024} MB; not reading it")
+    try:
+        text = sheets_mod.sheets_as_text(p)
+    except sheets_mod.SheetError as e:
+        raise ToolError(f"{p.name}: {e}") from None
+    if len(text.encode()) > 4 * MAX_TEXT_BYTES:
+        raise ToolError(f"{p.name} has more than {4 * MAX_TEXT_BYTES // 1024 // 1024} MB of cell text; not reading it")
+    return text
 
 
 TREE_FILES_PER_DIR = 25  # past this, a directory's files are summarised
@@ -563,8 +579,11 @@ class Toolbox:
 
     def tool_read_file(self, path: str, offset: int = 1, limit: int | None = None) -> str:
         p = self.ws.resolve(path)
-        text = _read_text(p)
-        self.ws.mark_seen(p)
+        if p.suffix.lower() in sheets_mod.SHEET_SUFFIXES:
+            text = _read_sheet(p)   # read-only view: not marked seen, so it can't be edited as text
+        else:
+            text = _read_text(p)
+            self.ws.mark_seen(p)
         lines = text.splitlines()
         total = len(lines)
         if total == 0:
@@ -1192,7 +1211,8 @@ TOOL_SCHEMAS = [
         ["path"]),
     _fn("read_file",
         "Read a text file. Returns numbered lines (the numbers are not part of the file). "
-        "Long files come back in pages; use offset to continue.",
+        "Long files come back in pages; use offset to continue. Spreadsheets (.ods, .xlsx) "
+        "come back as CSV, one section per sheet; they can be read but not edited.",
         {"path": _PATH,
          "offset": {"type": "integer", "description": "First line to return, 1-based (default 1)"},
          "limit": {"type": "integer", "description": "Maximum lines to return"}},
