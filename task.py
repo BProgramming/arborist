@@ -251,6 +251,9 @@ class AutoApprover:
     def approve_memory(self, fact, block, similar, web_tainted):
         return MemoryChoice("skip", reason="memory is off for delegated tasks")
 
+    def approve_mcp(self, server, tool, arguments, notes=()):
+        return Decision(False, "MCP servers are off for delegated tasks")
+
 
 class TaskToolbox(Toolbox):
     """The chat's tools, plus update_plan."""

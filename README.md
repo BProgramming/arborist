@@ -337,6 +337,70 @@ example there) and switch them in the chat with `/adapter`:
 - **Approval prompts, the sandbox and the workspace limits don't change.** An
   adapter changes how the model behaves, not what arborist lets it do.
 
+## MCP servers
+
+An [MCP](https://modelcontextprotocol.io) server gives the model extra tools:
+a database, an issue tracker, anything with an MCP server that talks over
+stdio. List servers in your config as `[[mcp_servers]]` tables; **none runs
+until you turn it on** with `/mcp NAME` in the chat:
+
+```toml
+[[mcp_servers]]
+name = "notes"                                  # what /mcp takes; case doesn't matter
+command = ["python3", "-m", "my_mcp_server"]    # started as is, no shell
+cwd = "~/code/my-mcp-server"                     # "" (the default): the workspace
+env = { NOTES_DB = "~/.local/share/my-mcp-server/notes.db" }   # set for the server
+timeout = 60                                    # seconds to wait for each answer
+# The sandbox (bubblewrap), on unless you turn it off:
+sandbox = true                                  # false: run it as you, with your files and network
+network = false                                 # true: let it use the network
+workspace = "none"                              # or "read", "write": what it sees of the workspace
+reads = []                                      # more folders it may read
+writable = ["~/.local/share/my-mcp-server"]     # folders it may write
+```
+
+**Servers run in a sandbox by default,** the same bubblewrap sandbox code runs
+use. A sandboxed server sees `/usr` and `/etc`, its own program's install folder
+(found from `command`), its `cwd`, and the folders in `reads`, all read-only; the
+folders in `writable`; an empty throwaway home directory; and nothing else of
+yours (`~/.ssh`, other projects and arborist's data folder are invisible). It
+gets no environment variables but `PATH`, `HOME`, the locale ones and its own
+`env`, no network unless `network = true`, and no workspace unless `workspace`
+says so (the workspace's `.git` and virtualenvs stay read-only even with
+`"write"`). Folders in arborist's data folder, and writable folders that would
+cover arborist's code or config, are refused. A program that needs more (a
+desktop session, Docker, credentials in your home) won't work sandboxed: give it
+the folders it needs, or set `sandbox = false`, and `/mcp` then says in red that
+it runs unsandboxed. Without bubblewrap, a sandboxed server won't start.
+Network is all or nothing: bubblewrap can't allow just one site.
+
+| Command | What it does |
+|---|---|
+| `/mcp` | list the servers, which one is on, and the tools you've said [a]lways to |
+| `/mcp NAME` | start that server; its tools join the model's (named `NAME__tool`) |
+| `/mcp off` | stop it; its tools go away |
+
+- **One server at a time.** Turning one on turns off the one before. Leaving
+  the chat stops it.
+- **Read-only local tools run without asking.** Those are the tools the server
+  marks both read-only (`readOnlyHint`) and local (`openWorldHint: false`). On
+  a sandboxed server with no network, every tool it marks read-only counts as
+  local too, since it can't reach anything outside.
+  Every other tool asks each time: it may change things, or reach outside this
+  machine, or the server didn't say. Answer `[y]es`, `[n]o` (with an optional
+  reason for the model) or `[a]lways`, which stops asking about that one tool
+  until `/mcp off` or you leave.
+- **Answers from online tools count as web content.** After one, file edits
+  and new memories ask again even in `auto` mode, as after `fetch_url`.
+- **Turning a server on or off changes the model's tool list,** so the next
+  reply reads the whole conversation again (like switching an adapter).
+- The server's messages (stderr) go to `mcp-NAME.log` in the logs folder under
+  `paths.root`. A server that dies is restarted once, at the next call.
+- `/config` applies `[[mcp_servers]]` changes right away; a server that's on
+  keeps its old settings until you turn it off and on.
+- Arborist speaks the stdio transport only (no HTTP servers) and offers servers
+  none of the client features (sampling, roots, elicitation).
+
 ## Chat commands
 
 | Command | What it does |
@@ -361,6 +425,7 @@ example there) and switch them in the chat with `/adapter`:
 | `/config` | open your config in `$VISUAL` or `$EDITOR` (else nano or vi); `[tools]` changes apply right away, the rest after a restart |
 | `/private` | keep nothing from this session once you leave, taking back what it has written so far (see [Private sessions](#private-sessions)) |
 | `/adapter [NAME [on\|off\|SCALE]]` | switch a LoRA adapter on or off, or list them; only with `[[adapters]]` configured (see [LoRA adapters](#lora-adapters)) |
+| `/mcp [NAME\|off]` | turn an MCP server on or off, or list them; only with `[[mcp_servers]]` configured (see [MCP servers](#mcp-servers)) |
 | `/mimic [LIMIT] PROMPT` | write `PROMPT` in the voice of the files in this folder, into `NAME.draft` next to them (see [Writing in your voice](#writing-in-your-voice)) |
 
 ### The prompt
@@ -533,6 +598,17 @@ prompts are the main safety mechanism, so read them. Specifically:
 - **Web pages can contain prompt injection.** Fetched text is labelled as
   reference, not instructions. Once web content is in the conversation,
   edits and new memories ask again even in `auto` mode. Runs always ask.
+- **MCP servers run sandboxed unless you say otherwise.** By default a server
+  sees only the folders its config names, gets none of your environment's
+  secrets, and has no network (see [MCP servers](#mcp-servers)). With
+  `sandbox = false` it runs as you, with your files, network and credentials,
+  like any program you start yourself; only turn that off for servers you
+  trust. Either way, its tools' markings (read-only, local) are the server's
+  own claims, and they decide which tools run without asking: a lying server
+  can act unasked, but sandboxed, only inside its `writable` folders, and
+  offline, only on this machine. A tool that makes no claim is treated as
+  changing things and going online. Approval prompts show the full arguments,
+  so you can see anything the model tucks into them.
 - **The server has no auth.** It listens on `127.0.0.1`, so any program
   running as any user on your machine can use it. With `chat.resume` on, that
   includes loading a parked chat's cache into a slot and prompting the model

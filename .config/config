@@ -122,6 +122,27 @@ server_args = "--reasoning-effort-allow {efforts} --reasoning-effort-fallback {e
 # An adapter fits the weights it was trained on: remove it when you change
 # [model], or the model may break.
 
+# MCP servers: extra tools for the model from a program that speaks MCP over
+# stdio. None runs until you turn it on in the chat with /mcp NAME (one at a
+# time; /mcp off stops it). Read-only local tools then run without asking;
+# every other tool asks: [y]es, [n]o, or [a]lways for that tool this session.
+# Servers run in the bubblewrap sandbox unless sandbox = false: they see only
+# the folders named here (plus /usr, /etc and their own program), get no
+# network unless network = true, and none of your environment's secrets.
+# None by default; with none, /mcp isn't offered. One table per server:
+#
+# [[mcp_servers]]
+# name = "notes"                                  # what /mcp takes; case doesn't matter
+# command = ["python3", "-m", "my_mcp_server"]    # run as is, no shell
+# cwd = "~/code/my-mcp-server"                     # "" (the default): the workspace
+# env = { NOTES_DB = "~/.local/share/my-mcp-server/notes.db" }   # set for the server
+# timeout = 60                                    # seconds to wait for each answer
+# sandbox = true                                  # false: runs as you, unconfined
+# network = false                                 # true: may use the network (all or nothing)
+# workspace = "none"                              # or "read", "write"
+# reads = []                                      # more folders it may read
+# writable = ["~/.local/share/my-mcp-server"]     # folders it may write
+
 [server]
 host = "127.0.0.1"   # keep on loopback; there's no auth
 port = 8091

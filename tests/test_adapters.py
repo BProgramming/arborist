@@ -179,7 +179,7 @@ def test_without_adapters_the_command_isnt_offered(load_toml, ws_root):
 
 def test_with_adapters_the_command_is_offered(load_toml, ws_root):
     c = make_chat(load_toml(adapter()), ws_root)
-    assert "adapter" in c._commands() and c._help() == chat.HELP
+    assert "adapter" in c._commands() and "  /adapter" in c._help() and "  /mcp " not in c._help()
     usage, _ = chat_input.command_help(c._help())["adapter"]
     assert usage == "/adapter [NAME [on|off|SCALE]]"
 

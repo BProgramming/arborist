@@ -137,6 +137,12 @@ EDIT_APPROVALS = {"ask", "auto"}
 # degrades).
 ADAPTER_KEYS = {"name": "", "url": "", "sha256": "", "scale": 1.0}
 ADAPTER_MAX_SCALE = 2.0
+# MCP servers ([[mcp_servers]]), started only by /mcp NAME in the chat.
+MCP_KEYS = {"name": "", "command": [], "env": {}, "cwd": "", "timeout": 60,
+            # The bubblewrap sandbox, on unless turned off per server.
+            "sandbox": True, "network": False, "workspace": "none", "reads": [], "writable": []}
+MCP_WORKSPACE = {"none", "read", "write"}
+MCP_MAX_TIMEOUT = 600
 
 
 class ConfigError(Exception):
@@ -149,12 +155,20 @@ def _merge(base: dict, override: dict) -> dict:
     adapters = override.pop("adapters", [])
     if not isinstance(adapters, list) or not all(isinstance(a, dict) for a in adapters):
         raise ConfigError("adapters must be [[adapters]] tables")
-    out = {"adapters": []}
+    servers = override.pop("mcp_servers", [])
+    if not isinstance(servers, list) or not all(isinstance(m, dict) for m in servers):
+        raise ConfigError("mcp_servers must be [[mcp_servers]] tables")
+    out = {"adapters": [], "mcp_servers": []}
     for i, a in enumerate(adapters, 1):
         unknown = set(a) - set(ADAPTER_KEYS)
         if unknown:
             raise ConfigError(f"unknown key(s) in adapter {i}: {', '.join(sorted(unknown))}")
         out["adapters"].append({**ADAPTER_KEYS, **a})
+    for i, m in enumerate(servers, 1):
+        unknown = set(m) - set(MCP_KEYS)
+        if unknown:
+            raise ConfigError(f"unknown key(s) in MCP server {i}: {', '.join(sorted(unknown))}")
+        out["mcp_servers"].append({**MCP_KEYS, **m})
     for section, defaults in base.items():
         user = override.get(section, {})
         if not isinstance(user, dict):
@@ -234,6 +248,39 @@ def _validate_adapters(c: dict) -> None:
                "(llama-server's --lora-scaled can't take such a path)")
 
 
+def _validate_mcp_servers(c: dict) -> None:
+    names = set()
+    for i, m in enumerate(c["mcp_servers"], 1):
+        # The name prefixes the server's tool names for the model, so it has
+        # to fit a function name: letters, digits, - and _.
+        _check(isinstance(m["name"], str) and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", m["name"]) is not None,
+               f"MCP server {i}: name must be 1-32 letters, digits, - or _ (it's what /mcp takes)")
+        where = f"MCP server {m['name']!r}"
+        _check(m["name"].lower() != "off", f"{where}: 'off' is what /mcp off takes; pick another name")
+        _check(m["name"].lower() not in names, f"{where} is listed twice (names ignore case)")
+        names.add(m["name"].lower())
+        _check(isinstance(m["command"], list) and m["command"] != []
+               and all(isinstance(a, str) and a for a in m["command"]),
+               f'{where}: command must be a list of strings, e.g. ["python3", "-m", "my_mcp_server"]')
+        _check(isinstance(m["env"], dict) and all(
+            isinstance(k, str) and k.replace("_", "").isalnum() and isinstance(v, str) for k, v in m["env"].items()),
+            f'{where}: env must be a table of NAME = "value" strings')
+        _check(isinstance(m["cwd"], str), f"{where}: cwd must be a folder, or \"\" for the workspace")
+        if m["cwd"]:
+            _check(Path(os.path.expanduser(m["cwd"])).is_dir(), f"{where}: cwd {m['cwd']!r} isn't a folder")
+        _check(_is_number(m["timeout"]) and 0 < m["timeout"] <= MCP_MAX_TIMEOUT,
+               f"{where}: timeout must be seconds, above 0 and at most {MCP_MAX_TIMEOUT}")
+        for key in ("sandbox", "network"):
+            _check(isinstance(m[key], bool), f"{where}: {key} must be true or false")
+        _check(m["workspace"] in MCP_WORKSPACE,
+               f"{where}: workspace must be one of {sorted(MCP_WORKSPACE)} (what the sandbox shows of it)")
+        for key in ("reads", "writable"):
+            _check(isinstance(m[key], list) and all(isinstance(v, str) and v for v in m[key]),
+                   f'{where}: {key} must be a list of folders, e.g. ["~/code/my-mcp-server"]')
+            for v in m[key]:
+                _check(os.path.isabs(os.path.expanduser(v)), f"{where}: {key} entry {v!r} must be an absolute path (or start with ~)")
+
+
 def _validate(c: dict) -> None:
     b, m, s, ch = c["build"], c["model"], c["server"], c["chat"]
     _check_types(c)
@@ -310,6 +357,7 @@ def _validate(c: dict) -> None:
         isinstance(v, str) and v.replace("_", "").isalnum() for v in ch["env_vars"]),
         'chat.env_vars must be a list of variable names, e.g. ["VIRTUAL_ENV"]')
     _validate_adapters(c)
+    _validate_mcp_servers(c)
     k = c["compaction"]
     _check(isinstance(k["enabled"], bool), "compaction.enabled must be true or false")
     for key in ("threshold", "target"):

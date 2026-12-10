@@ -21,12 +21,14 @@ class RecordingToolbox(Toolbox):
 class FakeApprover:
     """Records every approval request and answers from a script.
 
-    `change`, `run` and `fetch` are lists of Decisions consumed in order;
+    `change`, `run`, `fetch` and `mcp` are lists of Decisions consumed in order;
     when a list runs out, the default is to approve. `memory` is a list of
     MemoryChoices; the default is to keep both notes.
     """
 
-    def __init__(self, change=None, run=None, fetch=None, memory=None):
+    def __init__(self, change=None, run=None, fetch=None, memory=None, mcp=None):
+        self.mcp_answers = list(mcp or [])
+        self.mcp_requests: list[tuple[str, str, str, list[str]]] = []
         self.memory_answers = list(memory or [])
         self.memory_requests: list[tuple[str, str, list[str], bool]] = []
         self.change_answers = list(change or [])
@@ -56,6 +58,10 @@ class FakeApprover:
     def approve_memory(self, fact, block, similar, web_tainted):
         self.memory_requests.append((fact, block, list(similar), web_tainted))
         return self.memory_answers.pop(0) if self.memory_answers else MemoryChoice("keep")
+
+    def approve_mcp(self, server, tool, arguments, notes=()):
+        self.mcp_requests.append((server, tool, arguments, list(notes)))
+        return self.mcp_answers.pop(0) if self.mcp_answers else Decision(True)
 
     def approve_fetch(self, host, url, reason="", scope=""):
         self.fetch_requests.append((host, url))
